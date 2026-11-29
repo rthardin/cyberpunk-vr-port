@@ -30,6 +30,7 @@ extern "C" {
 extern "system" {
     fn MH_CreateHook(target: *mut c_void, detour: *mut c_void, original: *mut *mut c_void) -> i32;
     fn MH_EnableHook(target: *mut c_void) -> i32;
+    fn MH_RemoveHook(target: *mut c_void) -> i32;
 }
 const MH_OK: i32 = 0;
 
@@ -136,6 +137,20 @@ unsafe fn integer(p: *const Parameters, name: &CStr, fallback: u32) -> u32 {
         fallback
     }
 }
+/// Whether an NGX integer parameter (unsigned or signed) is present on `p`.
+unsafe fn has_integer(p: *const Parameters, name: &CStr) -> bool {
+    if p.is_null() {
+        return false;
+    }
+    let mut u = 0u32;
+    // SAFETY: the game's object.
+    if success(unsafe { (vt(p).get_u32)(p, name.as_ptr(), &mut u) }) {
+        return true;
+    }
+    let mut s = 0i32;
+    // SAFETY: as above.
+    success(unsafe { (vt(p).get_i32)(p, name.as_ptr(), &mut s) })
+}
 
 #[derive(Clone, Copy)]
 enum Value {
@@ -209,6 +224,7 @@ struct FeatureConfig {
     flags: u32,
     quality: u32,
     presets: [u32; 6],
+    preset_mask: u8,
 }
 impl FeatureConfig {
     fn matches(&self, o: &FeatureConfig) -> bool {
@@ -226,6 +242,7 @@ struct Registry {
 }
 impl Registry {
     fn remember(&mut self, handle: usize, parameters: usize, view: u32, config: FeatureConfig) {
+        self.entries.retain(|e| e.0 != handle);
         if self.entries.len() >= 128 {
             self.entries.remove(0);
         }
@@ -256,7 +273,10 @@ impl Registry {
             };
             match best {
                 Some(b) if rank <= best_rank => {
-                    if rank == 0 && best_rank == 0 && e.3.presets != b.3.presets {
+                    if rank == 0
+                        && best_rank == 0
+                        && (e.3.preset_mask, e.3.presets) != (b.3.preset_mask, b.3.presets)
+                    {
                         ambiguous = true;
                     }
                 }
@@ -360,6 +380,7 @@ struct State {
     flags: u32,
     quality: u32,
     presets: [u32; 6],
+    preset_mask: u8,
     settings: Settings,
     /// The centre it was built for (on the eye's lens axis at that time).
     center_region: foveated::Region,
@@ -555,6 +576,7 @@ fn message(text: &str) {
 struct Core {
     game_features: Registry,
     views: [Option<Ref>; 2],
+    last_view_config: [Option<(usize, FeatureConfig)>; 2],
     native_reset: [bool; 2],
     view_calls: [u64; 2],
 }
@@ -563,6 +585,7 @@ static CORE: Mutex<Core> = Mutex::new(Core {
         entries: Vec::new(),
     },
     views: [None, None],
+    last_view_config: [None, None],
     native_reset: [false; 2],
     view_calls: [0; 2],
 });
@@ -570,6 +593,8 @@ fn core() -> MutexGuard<'static, Core> {
     CORE.lock().unwrap_or_else(|p| p.into_inner())
 }
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+static CORE_INSTALLED: AtomicBool = AtomicBool::new(false);
+static SR_CREATED: AtomicBool = AtomicBool::new(false);
 /// The two evaluate exports' routes: [evaluate trampoline, create, release, target].
 static ROUTES: [[AtomicUsize; 4]; 2] = [
     [
@@ -586,6 +611,11 @@ static ROUTES: [[AtomicUsize; 4]; 2] = [
     ],
 ];
 static ORIGINAL_CREATE: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_CORE_CREATE: AtomicUsize = AtomicUsize::new(0);
+static CORE_INSTALL_MODULE: AtomicUsize = AtomicUsize::new(0);
+static CORE_INSTALL_ATTEMPT: AtomicU32 = AtomicU32::new(0);
+static NEXT_CORE_INSTALL: AtomicU64 = AtomicU64::new(0);
+static PINNED_INNER: AtomicUsize = AtomicUsize::new(0);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
@@ -596,6 +626,10 @@ static RETIRED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 thread_local! {
     /// The port's own NGX calls pass straight through.
     static INTERNAL: Cell<bool> = const { Cell::new(false) };
+    /// Re-entrancy guard for `core_create_hook` itself (does not suppress inner `create_hook`).
+    static CORE_INTERNAL: Cell<bool> = const { Cell::new(false) };
+    /// Set by inner `create_hook` when it intercepts a `feature == 1` call.
+    static INNER_CREATE_SEEN: Cell<bool> = const { Cell::new(false) };
 }
 struct Recursion(bool);
 impl Recursion {
@@ -606,6 +640,17 @@ impl Recursion {
 impl Drop for Recursion {
     fn drop(&mut self) {
         INTERNAL.with(|i| i.set(self.0));
+    }
+}
+struct CoreRecursion(bool);
+impl CoreRecursion {
+    fn new() -> Self {
+        CoreRecursion(CORE_INTERNAL.with(|i| i.replace(true)))
+    }
+}
+impl Drop for CoreRecursion {
+    fn drop(&mut self) {
+        CORE_INTERNAL.with(|i| i.set(self.0));
     }
 }
 
@@ -867,6 +912,7 @@ unsafe fn create_state(
         flags: config.flags,
         quality: config.quality,
         presets: config.presets,
+        preset_mask: config.preset_mask,
         settings,
         center_region,
         evaluations: 0,
@@ -931,7 +977,11 @@ unsafe fn evaluate_region(
         change.set_u32(c"PerfQualityValue", if central { state.quality } else { 5 });
         change.set_u32(c"DLSS.Feature.Create.Flags", state.flags | 2);
         for (i, key) in PRESET_KEYS.iter().enumerate() {
-            change.set_u32(key, if central { state.presets[i] } else { 5 });
+            if !central {
+                change.set_u32(key, 5);
+            } else if state.preset_mask & (1 << i) != 0 {
+                change.set_u32(key, state.presets[i]);
+            }
         }
         change.set_f32(c"MV.Scale.X", 1.0);
         change.set_f32(c"MV.Scale.Y", 1.0);
@@ -950,7 +1000,11 @@ unsafe fn evaluate_region(
         let route = &ROUTES[route];
         let slot = &mut state.handles[if central { 0 } else { 1 }];
         if slot.is_null() {
-            let create: CreateFn = core::mem::transmute(route[1].load(SeqCst));
+            let create_ptr = route[1].load(Acquire);
+            if create_ptr == 0 {
+                return 0xBAD0_0007;
+            }
+            let create: CreateFn = core::mem::transmute(create_ptr);
             let result = create(list.as_raw(), 1, p, slot);
             log(&format!(
                 "[foveated-native] create {} result=0x{:08X} handle={:016X}\n",
@@ -962,7 +1016,11 @@ unsafe fn evaluate_region(
                 return 0xBAD0_0005;
             }
         }
-        let evaluate: EvaluateFn = core::mem::transmute(route[0].load(SeqCst));
+        let eval_ptr = route[0].load(Acquire);
+        if eval_ptr == 0 {
+            return 0xBAD0_0007;
+        }
+        let evaluate: EvaluateFn = core::mem::transmute(eval_ptr);
         evaluate(list.as_raw(), *slot, p, core::ptr::null_mut())
     }
 }
@@ -1080,15 +1138,49 @@ unsafe fn process(
         flags,
         quality,
         presets: [0; 6],
+        preset_mask: 0,
     };
     if !g
         .game_features
         .find(handle as usize, params as usize, pose.view, &mut config)
     {
-        g.views[eye] = None;
-        message("Waiting for game DLSS configuration; native rendering");
-        return native(&mut g);
+        if let Some((_, prev)) = g.last_view_config[eye]
+            .filter(|(h, c)| *h == handle as usize && c.matches(&config))
+        {
+            config = prev;
+        } else {
+            // SAFETY: `params` is the game's live NGX parameter object.
+            let can_adopt = !g.game_features.entries.iter().any(|e| e.3.matches(&config))
+                && unsafe {
+                    has_integer(params, c"PerfQualityValue")
+                        && has_integer(params, c"DLSS.Feature.Create.Flags")
+                }
+                && quality <= 5;
+            if !can_adopt {
+                g.views[eye] = None;
+                message("Waiting for game DLSS configuration; native rendering");
+                return native(&mut g);
+            }
+            // SAFETY: `params` is the game's live NGX parameter object.
+            config = unsafe { read_feature_config(params) };
+            config.output_w = source.output_w;
+            config.output_h = source.output_h;
+            config.flags = flags;
+            config.quality = quality;
+            cvr_host::vlog_to!(
+                log,
+                "[foveated-native] adopted pre-hook feature={:016X} view={} output={}x{} quality={} flags=0x{:X} mask=0x{:02X}\n",
+                handle as usize,
+                pose.view,
+                config.output_w,
+                config.output_h,
+                config.quality,
+                config.flags,
+                config.preset_mask
+            );
+        }
     }
+    g.last_view_config[eye] = Some((handle as usize, config));
     // The physical eye: engine stereo evaluates eye 0 (left) and 1; MAIN / VRCAM are views 1 and 2, MAIN being the
     // right eye when the stereo assignment says so.
     let physical = if stereo_eye >= 0 {
@@ -1119,6 +1211,7 @@ unsafe fn process(
                 || s.flags != flags
                 || s.quality != quality
                 || s.presets != config.presets
+                || s.preset_mask != config.preset_mask
                 || !s.settings.same_reconstruction(&settings)
                 || s.center_region != wanted
         }
@@ -1193,20 +1286,8 @@ unsafe extern "C" fn hook1(
     // SAFETY: the game's call.
     unsafe { process(1, list, handle, p, callback) }
 }
-unsafe extern "C" fn create_hook(
-    list: *mut c_void,
-    feature: u32,
-    p: *mut Parameters,
-    handle: *mut *mut c_void,
-) -> Result {
-    // SAFETY: the trampoline MinHook made before this hook was enabled.
-    let original: CreateFn = unsafe { core::mem::transmute(ORIGINAL_CREATE.load(SeqCst)) };
-    if INTERNAL.with(Cell::get) || feature != 1 || p.is_null() {
-        // SAFETY: the game's call.
-        return unsafe { original(list, feature, p, handle) };
-    }
-    let _recursion = Recursion::new();
-    // SAFETY: the game's parameter object and call.
+unsafe fn read_feature_config(p: *const Parameters) -> FeatureConfig {
+    // SAFETY: `p` is a valid non-null NGX parameter object.
     unsafe {
         let mut config = FeatureConfig {
             output_w: integer(p, c"OutWidth", 0),
@@ -1214,34 +1295,114 @@ unsafe extern "C" fn create_hook(
             flags: integer(p, c"DLSS.Feature.Create.Flags", 0),
             quality: integer(p, c"PerfQualityValue", 0),
             presets: [0; 6],
+            preset_mask: 0,
         };
         for (i, key) in PRESET_KEYS.iter().enumerate() {
-            config.presets[i] = integer(p, key, 0);
+            if has_integer(p, key) {
+                config.preset_mask |= 1 << i;
+                config.presets[i] = integer(p, key, 0);
+            }
         }
+        config
+    }
+}
+unsafe extern "C" fn create_hook(
+    list: *mut c_void,
+    feature: u32,
+    p: *mut Parameters,
+    handle: *mut *mut c_void,
+) -> Result {
+    let orig = ORIGINAL_CREATE.load(Acquire);
+    if orig == 0 {
+        return 0xBAD0_0007;
+    }
+    // SAFETY: the trampoline MinHook made before this hook was enabled.
+    let original: CreateFn = unsafe { core::mem::transmute(orig) };
+    if INTERNAL.with(Cell::get) || feature != 1 || p.is_null() {
+        // SAFETY: the game's call.
+        return unsafe { original(list, feature, p, handle) };
+    }
+    let _recursion = Recursion::new();
+    // SAFETY: the game's parameter object and call.
+    unsafe {
+        let config = read_feature_config(p);
         let pose = node_pose();
         let result = original(list, feature, p, handle);
         if success(result) && !handle.is_null() && !(*handle).is_null() {
+            INNER_CREATE_SEEN.with(|s| s.set(true));
             let view = if pose.valid { pose.view } else { 0 };
             core()
                 .game_features
                 .remember(*handle as usize, p as usize, view, config);
             let pr = config.presets;
             cvr_host::vlog_to!(log,
-                "[foveated-native] game feature={:016X} params={:016X} view={} output={}x{} quality={} flags=0x{:X} presets={}/{}/{}/{}/{}/{}\n",
-                *handle as usize,
-                p as usize,
-                view,
-                config.output_w,
-                config.output_h,
-                config.quality,
-                config.flags,
-                pr[0],
-                pr[1],
-                pr[2],
-                pr[3],
-                pr[4],
-                pr[5]
+                "[foveated-native] game feature={:016X} params={:016X} view={} output={}x{} quality={} flags=0x{:X} presets={}/{}/{}/{}/{}/{} mask=0x{:02X}\n",
+                *handle as usize, p as usize, view, config.output_w, config.output_h,
+                config.quality, config.flags, pr[0], pr[1], pr[2], pr[3], pr[4], pr[5], config.preset_mask
             );
+        }
+        result
+    }
+}
+unsafe extern "C" fn core_create_hook(
+    list: *mut c_void,
+    feature: u32,
+    p: *mut Parameters,
+    handle: *mut *mut c_void,
+) -> Result {
+    let orig = ORIGINAL_CORE_CREATE.load(Acquire);
+    if orig == 0 {
+        return 0xBAD0_0007;
+    }
+    // SAFETY: the trampoline MinHook made before this hook was enabled.
+    let original: CreateFn = unsafe { core::mem::transmute(orig) };
+    if INTERNAL.with(Cell::get) || CORE_INTERNAL.with(Cell::get) || feature != 1 || p.is_null() {
+        // SAFETY: the game's call.
+        return unsafe { original(list, feature, p, handle) };
+    }
+    let _core_recursion = CoreRecursion::new();
+    INNER_CREATE_SEEN.with(|s| s.set(false));
+    // SAFETY: the game's parameter object and call.
+    unsafe {
+        let config_before = read_feature_config(p);
+        let pose = node_pose();
+        let result = original(list, feature, p, handle);
+        if success(result) && !handle.is_null() && !(*handle).is_null() {
+            SR_CREATED.store(true, Release);
+            if !INNER_CREATE_SEEN.with(Cell::get) {
+                let mut config = config_before;
+                if has_integer(p, c"OutWidth") {
+                    config.output_w = integer(p, c"OutWidth", config.output_w);
+                }
+                if has_integer(p, c"OutHeight") {
+                    config.output_h = integer(p, c"OutHeight", config.output_h);
+                }
+                if has_integer(p, c"DLSS.Feature.Create.Flags") {
+                    config.flags = integer(p, c"DLSS.Feature.Create.Flags", config.flags);
+                }
+                if has_integer(p, c"PerfQualityValue") {
+                    config.quality = integer(p, c"PerfQualityValue", config.quality);
+                }
+                for (i, key) in PRESET_KEYS.iter().enumerate() {
+                    if has_integer(p, key) {
+                        config.preset_mask |= 1 << i;
+                        config.presets[i] = integer(p, key, 0);
+                    }
+                }
+                let view = if pose.valid { pose.view } else { 0 };
+                core()
+                    .game_features
+                    .remember(*handle as usize, p as usize, view, config);
+                let pr = config.presets;
+                cvr_host::vlog_to!(log,
+                    "[foveated-native] core game feature={:016X} params={:016X} view={} output={}x{} quality={} flags=0x{:X} presets={}/{}/{}/{}/{}/{} mask=0x{:02X}\n",
+                    *handle as usize, p as usize, view, config.output_w, config.output_h,
+                    config.quality, config.flags, pr[0], pr[1], pr[2], pr[3], pr[4], pr[5], config.preset_mask
+                );
+                if !INSTALLED.load(Acquire) {
+                    NEXT_INSTALL.store(0, Release);
+                }
+            }
         }
         result
     }
@@ -1256,38 +1417,221 @@ static INSTALL_MODULE: AtomicUsize = AtomicUsize::new(0);
 static INSTALL_ATTEMPT: AtomicU32 = AtomicU32::new(0);
 const MH_ERROR_MEMORY_ALLOC: i32 = 9;
 
-/// MinHook's hook, or -- with no free memory near nvngx_dlss.dll for its relay -- the far hook
+struct PinnedModule(*mut c_void);
+impl PinnedModule {
+    fn hmodule(&self) -> windows::Win32::Foundation::HMODULE {
+        windows::Win32::Foundation::HMODULE(self.0)
+    }
+    fn into_leaked(self) -> windows::Win32::Foundation::HMODULE {
+        let raw = self.0;
+        core::mem::forget(self);
+        windows::Win32::Foundation::HMODULE(raw)
+    }
+}
+impl Drop for PinnedModule {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: acquired via `GetModuleHandleExW` without `UNCHANGED_REFCOUNT`.
+            unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
+        }
+    }
+}
+
+/// MinHook's hook, or -- with no free memory near `module_label` for its relay -- the far hook
 /// (cvr_engine::far_hook); the failure logged with the attempt.
 ///
 /// # Safety
-/// `target` is an NGX export; `detour` has its signature; `original` a static slot.
-unsafe fn hook_ngx(target: *mut c_void, detour: *mut c_void, original: *mut *mut c_void, what: &str) -> bool {
+/// `target` is an NGX export; `detour` has its signature; `slot` is a static `AtomicUsize`.
+unsafe fn hook_ngx(
+    target: *mut c_void,
+    detour: *mut c_void,
+    slot: &AtomicUsize,
+    what: &str,
+    module_label: &str,
+    attempt_info: Option<(u32, u32)>,
+) -> bool {
+    let log_fail = |status: i32| {
+        if let Some((attempt, max)) = attempt_info {
+            let suffix = if attempt >= max { "; not retrying for this DLSS module" } else { "" };
+            cvr_host::vlog_to!(log, "[foveated-native] {what} failed: {} (attempt {attempt}/{max}){suffix}\n", cvr_engine::hooks::status_name(status));
+        } else {
+            cvr_host::vlog_to!(log, "[foveated-native] {what} failed: {}\n", cvr_engine::hooks::status_name(status));
+        }
+    };
     // SAFETY: as the caller vouches.
     unsafe {
-        let mut created = MH_CreateHook(target, detour, original);
+        let mut tramp: *mut c_void = core::ptr::null_mut();
+        let created = MH_CreateHook(target, detour, &mut tramp);
         if created == MH_OK {
-            created = MH_EnableHook(target);
-        }
-        if created == MH_OK {
-            return true;
+            slot.store(tramp as usize, Release);
+            let enabled = MH_EnableHook(target);
+            if enabled == MH_OK {
+                return true;
+            }
+            MH_RemoveHook(target);
+            slot.store(0, Release);
+            log_fail(enabled);
+            return false;
         }
         if created == MH_ERROR_MEMORY_ALLOC {
-            let distant = cvr_engine::far_hook::far_inline_hook(target, detour, original);
-            log(&format!(
-                "[foveated-native] {what}: no free memory near nvngx_dlss.dll for MinHook; far hook {}\n",
-                distant.text()
-            ));
+            let distant = cvr_engine::far_hook::far_inline_hook(target, detour, slot.as_ptr() as *mut *mut c_void);
+            cvr_host::vlog_to!(log, "[foveated-native] {what}: no free memory near {module_label} for MinHook; far hook {}\n", distant.text());
             if distant == cvr_engine::far_hook::FarHookResult::Ok {
                 return true;
             }
         }
-        let attempt = INSTALL_ATTEMPT.load(SeqCst);
-        log(&format!(
-            "[foveated-native] {what} failed: {} (attempt {attempt}/{INSTALL_ATTEMPTS}){}\n",
-            cvr_engine::hooks::status_name(created),
-            if attempt >= INSTALL_ATTEMPTS { "; not retrying for this DLSS module" } else { "" }
-        ));
+        log_fail(created);
         false
+    }
+}
+
+unsafe fn has_ngx_d3d12_sr_exports(module: windows::Win32::Foundation::HMODULE) -> bool {
+    use windows::core::s;
+    use windows::Win32::System::LibraryLoader::GetProcAddress;
+    // SAFETY: `module` is a loaded module in this process.
+    unsafe {
+        GetProcAddress(module, s!("NVSDK_NGX_D3D12_CreateFeature")).is_some()
+            && GetProcAddress(module, s!("NVSDK_NGX_D3D12_ReleaseFeature")).is_some()
+            && (GetProcAddress(module, s!("NVSDK_NGX_D3D12_EvaluateFeature")).is_some()
+                || GetProcAddress(module, s!("NVSDK_NGX_D3D12_EvaluateFeature_C")).is_some())
+    }
+}
+
+unsafe fn find_dlss_sr_module(allow_fallback_dll: bool) -> Option<(PinnedModule, String)> {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    };
+    use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: Win32 module queries within the current process.
+    unsafe {
+        let ngx_loaded =
+            GetModuleHandleW(w!("_nvngx.dll")).is_ok() || GetModuleHandleW(w!("nvngx.dll")).is_ok();
+        if !ngx_loaded {
+            let mut pinned = core::ptr::null_mut();
+            if GetModuleHandleExW(0, w!("nvngx_dlss.dll").as_ptr(), &mut pinned) == 0 || pinned.is_null() {
+                return None;
+            }
+            let guard = PinnedModule(pinned);
+            if !has_ngx_d3d12_sr_exports(guard.hmodule()) {
+                return None;
+            }
+            let mut buf = [0u16; 2048];
+            let len = GetModuleFileNameW(pinned, buf.as_mut_ptr(), buf.len() as u32) as usize;
+            let label = if len > 0 && len < buf.len() {
+                String::from_utf16_lossy(&buf[..len])
+            } else {
+                "nvngx_dlss.dll".into()
+            };
+            return Some((guard, label));
+        }
+
+        if !allow_fallback_dll {
+            return None;
+        }
+
+        let process = GetCurrentProcess();
+        let mut stack_mods: [*mut c_void; 512] = [core::ptr::null_mut(); 512];
+        let mut heap_mods: Vec<*mut c_void> = Vec::new();
+        let mut needed = 0u32;
+        if EnumProcessModules(process, stack_mods.as_mut_ptr(), core::mem::size_of_val(&stack_mods) as u32, &mut needed) == 0 {
+            return None;
+        }
+        let total = needed as usize / core::mem::size_of::<*mut c_void>();
+        let slice: &[*mut c_void] = if total > stack_mods.len() {
+            heap_mods.resize(total, core::ptr::null_mut());
+            if EnumProcessModules(process, heap_mods.as_mut_ptr(), (heap_mods.len() * core::mem::size_of::<*mut c_void>()) as u32, &mut needed) == 0 {
+                return None;
+            }
+            let count = (needed as usize / core::mem::size_of::<*mut c_void>()).min(heap_mods.len());
+            &heap_mods[..count]
+        } else {
+            &stack_mods[..total]
+        };
+
+        let mut buf = [0u16; 2048];
+        let mut best_buf = [0u16; 2048];
+        let mut best: Option<(PinnedModule, u8, usize)> = None;
+        for &raw in slice {
+            if raw.is_null() {
+                continue;
+            }
+            let len = GetModuleFileNameW(raw, buf.as_mut_ptr(), buf.len() as u32) as usize;
+            if len == 0 || len >= buf.len() {
+                continue;
+            }
+            let prio = foveated::dlss_sr_module_priority(&buf[..len]);
+            let best_prio = best.as_ref().map_or(0, |b| b.1);
+            if prio == 0 || prio < best_prio {
+                continue;
+            }
+            let mut pinned = core::ptr::null_mut();
+            if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, raw as *const u16, &mut pinned) == 0 || pinned.is_null() {
+                continue;
+            }
+            let guard = PinnedModule(pinned);
+            if !has_ngx_d3d12_sr_exports(guard.hmodule()) {
+                continue;
+            }
+            best_buf[..len].copy_from_slice(&buf[..len]);
+            best = Some((guard, prio, len));
+        }
+        best.map(|(guard, _, len)| (guard, String::from_utf16_lossy(&best_buf[..len])))
+    }
+}
+
+fn install_core() {
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    };
+    // SAFETY: Win32 module queries and MinHook on the core NGX dispatcher.
+    unsafe {
+        for (name, label) in [(w!("_nvngx.dll"), "_nvngx.dll"), (w!("nvngx.dll"), "nvngx.dll")] {
+            let Ok(core_mod) = GetModuleHandleW(name) else {
+                continue;
+            };
+            NEXT_CORE_INSTALL.store(tick() + 2000, SeqCst);
+            if GetModuleHandleW(w!("CheekyFoveatedDLSSRuntime.dll")).is_ok() {
+                return;
+            }
+            let mut pinned = core::ptr::null_mut();
+            if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, core_mod.0 as *const u16, &mut pinned) == 0 || pinned.is_null() {
+                continue;
+            }
+            let pinned_mod = PinnedModule(pinned);
+            let create = GetProcAddress(pinned_mod.hmodule(), s!("NVSDK_NGX_D3D12_CreateFeature")).map_or(0, |f| f as usize);
+            if create == 0 {
+                continue;
+            }
+            if CORE_INSTALL_MODULE.swap(pinned_mod.0 as usize, SeqCst) != pinned_mod.0 as usize {
+                CORE_INSTALL_ATTEMPT.store(0, SeqCst);
+            }
+            if CORE_INSTALL_ATTEMPT.load(SeqCst) >= INSTALL_ATTEMPTS {
+                return;
+            }
+            let attempt = CORE_INSTALL_ATTEMPT.fetch_add(1, SeqCst) + 1;
+            if hook_ngx(
+                create as *mut c_void,
+                core_create_hook as *mut c_void,
+                &ORIGINAL_CORE_CREATE,
+                "Core CreateFeature hook",
+                label,
+                Some((attempt, INSTALL_ATTEMPTS)),
+            ) {
+                let _ = pinned_mod.into_leaked();
+                CORE_INSTALLED.store(true, SeqCst);
+                if !INSTALLED.load(Acquire) {
+                    NEXT_INSTALL.store(0, Release);
+                }
+                cvr_host::vlog_to!(log, "[foveated-native] hooked core NVSDK_NGX_D3D12_CreateFeature ({label})\n");
+            }
+            return;
+        }
     }
 }
 
@@ -1296,69 +1640,89 @@ fn install() {
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     // SAFETY: module queries and MinHook on NGX's exports.
     unsafe {
-        let Ok(module) = GetModuleHandleW(w!("nvngx_dlss.dll")) else {
+        let allow_fallback = SR_CREATED.load(Acquire)
+            || CORE_INSTALL_ATTEMPT.load(Acquire) >= INSTALL_ATTEMPTS
+            || GetMenuMode() == 0;
+        let Some((pinned_mod, module_label)) = find_dlss_sr_module(allow_fallback) else {
             return;
         };
         if GetModuleHandleW(w!("CheekyFoveatedDLSSRuntime.dll")).is_ok() {
             message("Another foveated backend is loaded; restart required");
             return;
         }
-        let create =
-            GetProcAddress(module, s!("NVSDK_NGX_D3D12_CreateFeature")).map_or(0, |f| f as usize);
-        let release =
-            GetProcAddress(module, s!("NVSDK_NGX_D3D12_ReleaseFeature")).map_or(0, |f| f as usize);
+        let create = GetProcAddress(pinned_mod.hmodule(), s!("NVSDK_NGX_D3D12_CreateFeature")).map_or(0, |f| f as usize);
+        let release = GetProcAddress(pinned_mod.hmodule(), s!("NVSDK_NGX_D3D12_ReleaseFeature")).map_or(0, |f| f as usize);
         if create == 0 || release == 0 {
             return;
         }
-        if INSTALL_MODULE.swap(module.0 as usize, SeqCst) != module.0 as usize {
+        let mod_addr = pinned_mod.0 as usize;
+        if INSTALL_MODULE.swap(mod_addr, SeqCst) != mod_addr {
             INSTALL_ATTEMPT.store(0, SeqCst);
         }
         if INSTALL_ATTEMPT.load(SeqCst) >= INSTALL_ATTEMPTS {
             return;
         }
-        INSTALL_ATTEMPT.fetch_add(1, SeqCst);
-        if ORIGINAL_CREATE.load(SeqCst) == 0
-            && !hook_ngx(
-                create as *mut c_void,
-                create_hook as *mut c_void,
-                ORIGINAL_CREATE.as_ptr() as *mut *mut c_void,
-                "CreateFeature hook",
-            )
-        {
-            return;
-        }
-        let create = ORIGINAL_CREATE.load(SeqCst);
+        let attempt = INSTALL_ATTEMPT.fetch_add(1, SeqCst) + 1;
         let names = [
             c"NVSDK_NGX_D3D12_EvaluateFeature",
             c"NVSDK_NGX_D3D12_EvaluateFeature_C",
         ];
         let hooks = [hook0 as *const () as usize, hook1 as *const () as usize];
+        let mut eval0_target = 0usize;
+        let mut eval_hooked = false;
         for i in 0..2 {
-            let target =
-                GetProcAddress(module, windows::core::PCSTR(names[i].as_ptr() as *const u8))
-                    .map_or(0, |f| f as usize);
-            if target == 0 || (i == 1 && target == ROUTES[0][3].load(SeqCst)) {
+            let target = GetProcAddress(pinned_mod.hmodule(), windows::core::PCSTR(names[i].as_ptr() as *const u8))
+                .map_or(0, |f| f as usize);
+            if target == 0 || (i == 1 && target == eval0_target) {
                 continue;
             }
-            if ROUTES[i][0].load(SeqCst) != 0 {
+            if i == 0 {
+                eval0_target = target;
+            }
+            if ROUTES[i][0].load(Acquire) != 0 {
+                eval_hooked = true;
                 continue;
             }
-            ROUTES[i][1].store(create, SeqCst);
-            ROUTES[i][2].store(release, SeqCst);
-            ROUTES[i][3].store(target, SeqCst);
+            ROUTES[i][1].store(create, Release);
+            ROUTES[i][2].store(release, Release);
             if hook_ngx(
                 target as *mut c_void,
                 hooks[i] as *mut c_void,
-                ROUTES[i][0].as_ptr() as *mut *mut c_void,
+                &ROUTES[i][0],
                 &names[i].to_string_lossy(),
+                &module_label,
+                Some((attempt, INSTALL_ATTEMPTS)),
             ) {
-                INSTALLED.store(true, SeqCst);
-                log(&format!(
-                    "[foveated-native] hooked {}\n",
-                    names[i].to_string_lossy()
-                ));
+                ROUTES[i][3].store(target, Release);
+                eval_hooked = true;
+                cvr_host::vlog_to!(log, "[foveated-native] hooked {} ({module_label})\n", names[i].to_string_lossy());
             }
         }
+        if !eval_hooked {
+            return;
+        }
+        if ORIGINAL_CREATE.load(Acquire) == 0
+            && hook_ngx(
+                create as *mut c_void,
+                create_hook as *mut c_void,
+                &ORIGINAL_CREATE,
+                "CreateFeature hook",
+                &module_label,
+                Some((attempt, INSTALL_ATTEMPTS)),
+            )
+        {
+            let tramp = ORIGINAL_CREATE.load(Acquire);
+            for route in &ROUTES {
+                if route[0].load(Acquire) != 0 {
+                    route[1].store(tramp, Release);
+                }
+            }
+        }
+        if PINNED_INNER.load(Acquire) != mod_addr {
+            PINNED_INNER.store(mod_addr, Release);
+            let _ = pinned_mod.into_leaked();
+        }
+        INSTALLED.store(true, SeqCst);
     }
 }
 
@@ -1577,11 +1941,13 @@ pub unsafe extern "C" fn cvr_foveated_dlss_status(out: *mut Status) {
 #[no_mangle]
 pub extern "C" fn cvr_foveated_dlss_tick() {
     foveated::cvr_foveated_update_settings();
+    if !CORE_INSTALLED.load(SeqCst) && tick() >= NEXT_CORE_INSTALL.load(SeqCst) {
+        install_core();
+    }
     if !INSTALLED.load(SeqCst) && tick() >= NEXT_INSTALL.load(SeqCst) {
         NEXT_INSTALL.store(tick() + 2000, SeqCst);
         install();
     }
-    let g = core();
     let retired = core::mem::take(&mut *RETIRED.lock().unwrap_or_else(|p| p.into_inner()));
     for (release, handle) in retired {
         use windows_sys::Win32::System::LibraryLoader::{
@@ -1605,6 +1971,7 @@ pub extern "C" fn cvr_foveated_dlss_tick() {
     static NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
     if tick() >= NEXT_REPORT.load(SeqCst) {
         NEXT_REPORT.store(tick() + 500, SeqCst);
+        let g = core();
         publish(&g);
     }
 }
@@ -1655,4 +2022,5 @@ pub extern "C" fn cvr_foveated_dlss_reset_list(list: *mut c_void) {
 pub extern "C" fn cvr_foveated_dlss_shutdown() {
     let mut g = core();
     g.views = [None, None];
+    g.last_view_config = [None, None];
 }

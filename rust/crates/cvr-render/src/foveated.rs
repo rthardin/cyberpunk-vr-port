@@ -218,6 +218,45 @@ pub fn center_region(settings: Settings, render_w: u32, render_h: u32, output_w:
     }
 }
 
+fn sep(c: u16) -> bool {
+    c == b'/' as u16 || c == b'\\' as u16
+}
+fn eq_ascii(s: &[u16], lower: &[u8]) -> bool {
+    s.len() == lower.len()
+        && s.iter()
+            .zip(lower)
+            .all(|(&c, &b)| c <= 0x7F && (c as u8).to_ascii_lowercase() == b)
+}
+/// Ranks a UTF-16 module path for DLSS SR hooking (`3` = driver override, `2` = NGX OTA,
+/// `1` = direct `nvngx_dlss.dll`, `0` = other) with zero heap allocations.
+pub fn dlss_sr_module_priority(path: &[u16]) -> u8 {
+    if path.last().is_none_or(|&c| sep(c)) {
+        return 0;
+    }
+    if let Some(pos) = path.windows(12).rposition(|w| {
+        sep(w[0]) && eq_ascii(&w[1..4], b"ngx") && sep(w[4]) && eq_ascii(&w[5..11], b"models") && sep(w[11])
+    }) {
+        let rest = &path[pos + 12..];
+        let Some(split) = rest.iter().position(|&c| sep(c)) else {
+            return 0;
+        };
+        let (dir, tail) = (&rest[..split], &rest[split + 1..]);
+        if tail.is_empty() {
+            return 0;
+        }
+        if eq_ascii(dir, b"dlss_override")
+            || (dir.len() >= 15
+                && eq_ascii(&dir[..14], b"dlss_override_")
+                && dir[14..].iter().all(|&c| c >= b'0' as u16 && c <= b'9' as u16))
+        {
+            return 3;
+        }
+        return u8::from(eq_ascii(dir, b"dlss")) * 2;
+    }
+    let name = path.iter().rposition(|&c| sep(c)).map_or(path, |p| &path[p + 1..]);
+    u8::from(eq_ascii(name, b"nvngx_dlss.dll"))
+}
+
 /// ParseSetting: one ini line, as `sscanf_s` reads it; xr_foveated_edges (the old form) sets the axes no explicit key set.
 ///
 /// # Safety
@@ -464,5 +503,36 @@ mod tests {
             assert!(parse_setting(c"xr_foveated_edges = 10".as_ptr(), &mut v));
         }
         assert_eq!((v.width_percent, v.height_percent), (50.0, 80.0));
+    }
+
+    #[test]
+    fn dlss_sr_module_priority_ranks_ota_override_and_dll() {
+        let p = |s: &str| dlss_sr_module_priority(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(p(r"C:\ProgramData\NVIDIA\NGX\models\dlss_override\versions\1\files\160_E658700.bin"), 3);
+        assert_eq!(p(r"C:\ProgramData\NVIDIA\NGX\models\dlss_override_0\versions\1\files\160_E658700.bin"), 3);
+        assert_eq!(p(r"C:/ProgramData/NVIDIA/NGX/models/dlss/versions/20318480/files/160_E658700.bin"), 2);
+        assert_eq!(p(r"C:\Games\Cyberpunk 2077\bin\x64\nvngx_dlss.dll"), 1);
+        assert_eq!(p("nvngx_dlss.dll"), 1);
+        for non_match in [
+            "",
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss\versions\1\",
+            r"C:\ProgramData\NVIDIA\NGX\models\dlssg\versions\1\files\a.bin",
+            r"C:\ProgramData\NVIDIA\NGX\models\dlssd\versions\1\files\a.bin",
+            r"C:\ProgramData\NVIDIA\NGX\models\dlssnr\versions\1\files\a.bin",
+            r"C:\ProgramData\NVIDIA\NGX\models\sl_dlss_override_0\versions\1\files\a.bin",
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss_d_override_0\versions\1\files\a.bin",
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss_override_d_0\versions\1\files\a.bin",
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss_override_\versions\1\files\a.bin",
+            r"C:\ProgramData\NVIDIA\NGX\models\nvngx_dlss.dll",
+            r"C:\Games\Cyberpunk 2077\bin\x64\nvngx_dlssg.dll",
+        ] {
+            assert_eq!(p(non_match), 0, "{non_match}");
+        }
+        let mut bad_sep: Vec<u16> = r"C:\ngx\models\dlss".encode_utf16().collect();
+        bad_sep.extend([0x012F, b'a' as u16]);
+        assert_eq!(dlss_sr_module_priority(&bad_sep), 0);
+        let mut bad_char: Vec<u16> = "nvngx_dlss.dll".encode_utf16().collect();
+        bad_char[0] = 0x016E;
+        assert_eq!(dlss_sr_module_priority(&bad_char), 0);
     }
 }
